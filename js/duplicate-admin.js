@@ -1,20 +1,56 @@
 /**
- * Sincronizador Multisite - Duplicate Admin JavaScript
+ * Sincronizador Multisite - "Duplicar en" (individual y masivo)
+ *
+ * Individual: acción de fila o meta box del editor → un contenido a un sitio.
+ * Masivo: acción en lote "Duplicar / actualizar en…" del listado → los contenidos
+ * marcados a un sitio, en lotes de mms_ajax.chunk_size enviados de uno en uno.
+ * En ambos casos, si el contenido ya existe en el destino se actualiza.
  */
 
 jQuery(document).ready(function ($) {
 
-    // Handle duplicate content click
+    var CHUNK_SIZE = parseInt(mms_ajax.chunk_size, 10) || 5;
+    var CHUNK_PAUSE = 400; // ms entre lote y lote
+    var bulkRunning = false;
+    var bulkStopRequested = false;
+
+    // Acción de fila / meta box
     $(document).on('click', '.mms-duplicate-content', function (e) {
         e.preventDefault();
 
-        var postId = $(this).data('post-id');
-        var postType = $(this).data('post-type');
-
-        showSiteSelector(postId, postType);
+        showSiteSelector({
+            mode: 'single',
+            postId: $(this).data('post-id'),
+            postType: $(this).data('post-type')
+        });
     });
 
-    // Handle site selection
+    // Acción masiva del listado
+    $(document).on('click', '#doaction, #doaction2', function (e) {
+        var select = $(this).attr('id') === 'doaction' ? $('#bulk-action-selector-top') : $('#bulk-action-selector-bottom');
+        if (select.val() !== mms_ajax.bulk_action) {
+            return;
+        }
+        e.preventDefault();
+
+        var posts = [];
+        $('#the-list input[name="post[]"]:checked').each(function () {
+            var id = parseInt($(this).val(), 10);
+            var title = $.trim($('#post-' + id).find('.row-title').first().text());
+            if (id) {
+                posts.push({ id: id, title: title || ('#' + id) });
+            }
+        });
+
+        if (!posts.length) {
+            alert('Selecciona al menos un contenido.');
+            return;
+        }
+
+        showSiteSelector({ mode: 'bulk', posts: posts });
+    });
+
+    // Elegir sitio
     $(document).on('click', '.mms-site-item', function () {
         if ($(this).hasClass('is-disabled')) {
             return;
@@ -24,88 +60,123 @@ jQuery(document).ready(function ($) {
         $(this).find('input[type="radio"]').prop('checked', true);
     });
 
-    // Handle confirm button
+    // Confirmar
     $(document).on('click', '.mms-confirm-duplicate', function () {
-        var selectedSite = $('.mms-site-item.selected input[type="radio"]').val();
-        var postId = $(this).data('post-id');
+        var selected = $('.mms-site-item.selected input[type="radio"]');
+        var selector = $('.mms-site-selector');
+        var opts = selector.data('mms-opts');
 
-        if (!selectedSite) {
+        if (!selected.length) {
             alert(mms_ajax.strings.select_site);
             return;
         }
 
-        duplicateContent(postId, selectedSite);
+        var siteId = selected.val();
+        var siteName = selected.closest('.mms-site-item').find('.mms-site-name').text();
+
+        if (opts.mode === 'bulk') {
+            if (!confirm('Se van a duplicar/actualizar ' + opts.posts.length + ' contenido(s) en "' + siteName + '", en lotes de ' + CHUNK_SIZE + '. ¿Continuar?')) {
+                return;
+            }
+            runBulk(opts.posts, siteId, siteName);
+        } else {
+            duplicateContent(opts.postId, siteId);
+        }
     });
 
-    // Handle cancel button
-    $(document).on('click', '.mms-cancel-duplicate', function () {
+    // Cancelar / cerrar
+    $(document).on('click', '.mms-cancel-duplicate, .mms-overlay', function () {
+        if (bulkRunning) {
+            return;
+        }
         hideSiteSelector();
     });
 
-    // Handle overlay click
-    $(document).on('click', '.mms-overlay', function () {
-        hideSiteSelector();
+    // Detener el masivo (termina el lote en curso)
+    $(document).on('click', '.mms-stop-bulk', function () {
+        bulkStopRequested = true;
+        $(this).prop('disabled', true).text('Deteniendo…');
     });
 
-    function showSiteSelector(postId, postType) {
-        // Create overlay
-        var overlay = $('<div class="mms-overlay"></div>');
+    // Al terminar el masivo se recarga el listado
+    $(document).on('click', '.mms-close-bulk', function () {
+        hideSiteSelector();
+        window.location.reload();
+    });
 
-        // Create selector HTML
-        var selectorHtml = `
-            <div class="mms-site-selector">
-                <div class="mms-site-selector-header">
-                    <h3>Duplicar ${postType} en otro sitio</h3>
-                </div>
-                <div class="mms-site-selector-body">
-                    <div class="mms-loading">
-                        <div class="spinner is-active"></div>
-                        <p>Cargando sitios disponibles...</p>
-                    </div>
-                    <div class="mms-site-list" style="display: none;"></div>
-                </div>
-                <div class="mms-site-selector-footer" style="display: none;">
-                    <button type="button" class="button mms-cancel-duplicate">Cancelar</button>
-                    <button type="button" class="button button-primary mms-confirm-duplicate" data-post-id="${postId}">Duplicar</button>
-                </div>
-            </div>
-        `;
+    window.addEventListener('beforeunload', function (e) {
+        if (bulkRunning) {
+            e.preventDefault();
+            e.returnValue = '';
+        }
+    });
 
-        // Add to page
-        $('body').append(overlay);
-        $('body').append(selectorHtml);
+    function showSiteSelector(opts) {
+        var title = opts.mode === 'bulk'
+            ? 'Duplicar / actualizar ' + opts.posts.length + ' contenido(s) en otro sitio'
+            : 'Duplicar ' + (mms_ajax.type_label || opts.postType) + ' en otro sitio';
+        var hint = opts.mode === 'bulk'
+            ? 'Los contenidos que ya existan en el sitio elegido se actualizarán (contenido, campos, categorías e imagen). Solo se envían los publicados.'
+            : 'Si el contenido ya existe en el sitio elegido, se actualizará.';
 
-        // Load sites
-        loadAvailableSites(postId);
+        var selector = $(
+            '<div class="mms-site-selector">' +
+                '<div class="mms-site-selector-header"><h3></h3></div>' +
+                '<div class="mms-site-selector-body">' +
+                    '<p class="mms-hint"></p>' +
+                    '<div class="mms-loading"><div class="spinner is-active"></div><p>Cargando sitios disponibles...</p></div>' +
+                    '<div class="mms-site-list" style="display: none;"></div>' +
+                    '<div class="mms-bulk-progress" style="display: none;">' +
+                        '<p class="mms-bulk-status"></p>' +
+                        '<div class="mms-progress-bar"><span></span></div>' +
+                        '<ul class="mms-bulk-log"></ul>' +
+                    '</div>' +
+                '</div>' +
+                '<div class="mms-site-selector-footer" style="display: none;">' +
+                    '<button type="button" class="button mms-cancel-duplicate">Cancelar</button> ' +
+                    '<button type="button" class="button button-primary mms-confirm-duplicate"></button>' +
+                '</div>' +
+            '</div>'
+        );
+
+        selector.find('h3').text(title);
+        selector.find('.mms-hint').text(hint);
+        selector.find('.mms-confirm-duplicate').text(opts.mode === 'bulk' ? 'Duplicar / actualizar' : 'Duplicar');
+        selector.data('mms-opts', opts);
+
+        $('body').append('<div class="mms-overlay"></div>').append(selector);
+
+        loadAvailableSites(opts.mode === 'single' ? opts.postId : 0);
     }
 
     function loadAvailableSites(postId) {
-        // El servidor saca el slug y el tipo del propio post (el del enlace pulsado)
+        // Con post_id el servidor marca los sitios donde ya existe; sin él (masivo), no
+        var data = { action: 'get_available_sites', nonce: mms_ajax.nonce };
+        if (postId) {
+            data.post_id = postId;
+        }
+
         $.ajax({
             url: mms_ajax.ajax_url,
             type: 'POST',
-            data: {
-                action: 'get_available_sites',
-                nonce: mms_ajax.nonce,
-                post_id: postId
-            },
+            data: data,
             success: function (response) {
                 if (response.success) {
                     displaySites(response.data.sites);
                 } else {
                     alert('Error al cargar sitios: ' + response.data);
+                    hideSiteSelector();
                 }
             },
             error: function () {
                 alert('Error de conexión al cargar sitios');
+                hideSiteSelector();
             }
         });
     }
 
     function displaySites(sites) {
         var siteList = $('.mms-site-list');
-        var loading = $('.mms-loading');
-        var footer = $('.mms-site-selector-footer');
 
         if (sites.length === 0) {
             siteList.html('<p>No hay sitios disponibles para duplicar.</p>');
@@ -121,25 +192,22 @@ jQuery(document).ready(function ($) {
                     .append($('<span class="mms-site-url"></span>').text(site.domain + site.path));
 
                 if (site.exists) {
-                    item.addClass('is-disabled');
-                    radio.prop('disabled', true);
-                    label.append($('<span class="mms-site-exists"></span>').text('Ya existe en este sitio'));
+                    label.append($('<span class="mms-site-exists"></span>').text('Ya existe: se actualizará'));
                 }
 
                 siteList.append(item.append(radio, label));
             });
         }
 
-        loading.hide();
+        $('.mms-loading').hide();
         siteList.show();
-        footer.show();
+        $('.mms-site-selector-footer').show();
     }
 
     function duplicateContent(postId, targetSiteId) {
         var confirmBtn = $('.mms-confirm-duplicate');
         var originalText = confirmBtn.text();
 
-        // Show loading state
         confirmBtn.prop('disabled', true).text(mms_ajax.strings.duplicating);
 
         $.ajax({
@@ -153,17 +221,11 @@ jQuery(document).ready(function ($) {
             },
             success: function (response) {
                 if (response.success) {
-                    // Show success message
                     showNotice('success', response.data.message);
-
-                    // Hide selector
                     hideSiteSelector();
 
-                    // Optionally redirect to the new post
-                    if (response.data.target_site_url) {
-                        if (confirm('¿Deseas ver el contenido duplicado?')) {
-                            window.open(response.data.target_site_url, '_blank');
-                        }
+                    if (response.data.target_site_url && confirm('¿Deseas ver el contenido en el sitio destino?')) {
+                        window.open(response.data.target_site_url, '_blank');
                     }
                 } else {
                     showNotice('error', response.data);
@@ -178,6 +240,120 @@ jQuery(document).ready(function ($) {
         });
     }
 
+    /**
+     * Envía los contenidos en lotes de CHUNK_SIZE, uno detrás de otro (nunca en paralelo).
+     */
+    function runBulk(posts, siteId, siteName) {
+        var chunks = [];
+        for (var i = 0; i < posts.length; i += CHUNK_SIZE) {
+            chunks.push(posts.slice(i, i + CHUNK_SIZE));
+        }
+
+        var counts = { created: 0, updated: 0, skipped: 0, error: 0 };
+        var processed = 0;
+        var total = posts.length;
+
+        bulkRunning = true;
+        bulkStopRequested = false;
+
+        $('.mms-hint, .mms-site-list').hide();
+        $('.mms-bulk-progress').show();
+        $('.mms-site-selector-footer').html(
+            '<button type="button" class="button mms-stop-bulk">Detener</button>'
+        );
+
+        updateProgress();
+        sendChunk(0);
+
+        function sendChunk(index) {
+            if (index >= chunks.length || bulkStopRequested) {
+                finish(index < chunks.length);
+                return;
+            }
+
+            var chunk = chunks[index];
+            $('.mms-bulk-status').text(
+                'Lote ' + (index + 1) + ' de ' + chunks.length + ' → ' + siteName + ' (' + processed + '/' + total + ')'
+            );
+
+            $.ajax({
+                url: mms_ajax.ajax_url,
+                type: 'POST',
+                data: {
+                    action: 'mms_bulk_duplicate_chunk',
+                    nonce: mms_ajax.nonce,
+                    target_site_id: siteId,
+                    post_ids: chunk.map(function (p) { return p.id; })
+                }
+            }).done(function (response) {
+                if (response && response.success) {
+                    var seen = {};
+                    response.data.results.forEach(function (r) {
+                        seen[r.post_id] = true;
+                        logResult(r);
+                    });
+                    // Por si el servidor no devolvió alguno
+                    chunk.forEach(function (p) {
+                        if (!seen[p.id]) {
+                            logResult({ post_id: p.id, title: p.title, status: 'error', message: 'Sin respuesta del servidor.' });
+                        }
+                    });
+                } else {
+                    var msg = response && response.data ? response.data : 'Respuesta no válida.';
+                    chunk.forEach(function (p) {
+                        logResult({ post_id: p.id, title: p.title, status: 'error', message: msg });
+                    });
+                }
+            }).fail(function (xhr) {
+                var msg = 'Error de conexión' + (xhr && xhr.status ? ' (HTTP ' + xhr.status + ')' : '') + '.';
+                chunk.forEach(function (p) {
+                    logResult({ post_id: p.id, title: p.title, status: 'error', message: msg });
+                });
+            }).always(function () {
+                setTimeout(function () { sendChunk(index + 1); }, CHUNK_PAUSE);
+            });
+        }
+
+        function logResult(r) {
+            var labels = { created: 'Creado', updated: 'Actualizado', skipped: 'Omitido', error: 'Error' };
+            var status = counts.hasOwnProperty(r.status) ? r.status : 'error';
+            counts[status]++;
+            processed++;
+
+            var li = $('<li></li>').addClass('is-' + status);
+            li.append($('<strong></strong>').text(labels[status] + ': '));
+            if (r.edit_url) {
+                li.append($('<a target="_blank" rel="noopener"></a>').attr('href', r.edit_url).text(r.title));
+            } else {
+                li.append(document.createTextNode(r.title));
+            }
+            if (r.message) {
+                li.append($('<span class="mms-log-msg"></span>').text(' — ' + r.message));
+            }
+            $('.mms-bulk-log').append(li).scrollTop(1e9);
+
+            updateProgress();
+        }
+
+        function updateProgress() {
+            $('.mms-progress-bar span').css('width', (total ? Math.round(processed / total * 100) : 0) + '%');
+        }
+
+        function finish(stopped) {
+            bulkRunning = false;
+
+            var summary = (stopped ? 'Detenido. ' : 'Terminado. ') +
+                counts.created + ' creado(s), ' + counts.updated + ' actualizado(s), ' +
+                counts.skipped + ' omitido(s), ' + counts.error + ' error(es)' +
+                (stopped ? ' — ' + (total - processed) + ' sin procesar.' : '.');
+
+            $('.mms-bulk-status').text(summary);
+            $('.mms-site-selector-footer').html(
+                '<button type="button" class="button button-primary mms-close-bulk">Cerrar</button>'
+            );
+        }
+    }
+
     function hideSiteSelector() {
         $('.mms-overlay').remove();
         $('.mms-site-selector').remove();
@@ -185,19 +361,11 @@ jQuery(document).ready(function ($) {
 
     function showNotice(type, message) {
         var noticeClass = type === 'success' ? 'notice-success' : 'notice-error';
-        var notice = $(`
-            <div class="notice ${noticeClass} is-dismissible">
-                <p>${message}</p>
-                <button type="button" class="notice-dismiss">
-                    <span class="screen-reader-text">Descartar este aviso.</span>
-                </button>
-            </div>
-        `);
+        var notice = $('<div class="notice is-dismissible"><p></p></div>').addClass(noticeClass);
+        notice.find('p').text(message);
 
-        // Add to admin notices area
-        $('.wrap h1').first().after(notice);
+        $('.wrap h1, .wrap .wp-heading-inline').first().after(notice);
 
-        // Auto-dismiss after 5 seconds
         setTimeout(function () {
             notice.fadeOut();
         }, 5000);
